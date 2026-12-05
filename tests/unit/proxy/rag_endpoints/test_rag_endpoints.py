@@ -29,9 +29,10 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     detect_content_type_from_filename,
 )
 from litellm.proxy.proxy_server import app
-from litellm.types.utils import SpecialEnums
+from litellm.types.utils import ModelResponse, SpecialEnums
 from litellm.types.vector_stores import LiteLLM_ManagedVectorStore
 from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
+from tests.unit.proxy._prisma import prisma_with_empty_config
 
 _TEAM_PROVIDER_KEY: Final = "team-openai-key"
 _REGISTRY_PROVIDER_KEY: Final = "registry-openai-key"
@@ -2753,3 +2754,101 @@ class TestVectorStoreUploadControls:
         assert server_filename.endswith(".txt")
         assert secured_content_type == "text/plain"
         assert content_bytes == b"benign document text\n"
+
+
+@dataclass(frozen=True, slots=True)
+class _CustomerRows:
+    identifier: str
+    rows: Mapping[str, Mapping[str, object]]
+
+    async def find_unique(
+        self, where: Mapping[str, object], include: Mapping[str, bool] | None = None
+    ) -> Mapping[str, object] | None:
+        return self.rows.get(str(where[self.identifier]))
+
+
+def _customer_database(allowed_models: Sequence[str]) -> object:
+    client: Final = prisma_with_empty_config()
+    database: Final = client.db
+    database.litellm_customerorganizationtable = _CustomerRows(
+        "customer_org_id", {"org-1": {"budget": {"allowed_models": list(allowed_models)}}}
+    )
+    database.litellm_customerteamtable = _CustomerRows("customer_team_id", {})
+    database.litellm_customermembertable = _CustomerRows("customer_member_id", {})
+    return client
+
+
+def _rag_query_as_customer_key(
+    customer_models: Sequence[str] | None,
+    rerank_model: str,
+    check_rerank_model: bool = True,
+    llm_router: Router | None = None,
+) -> int:
+    auth: Final = UserAPIKeyAuth(
+        user_id="user-a",
+        user_role=LitellmUserRoles.INTERNAL_USER.value,
+        metadata={"customer_org_id": "org-1"} if customer_models is not None else {},
+    )
+    original_overrides: Final = app.dependency_overrides.copy()
+    app.dependency_overrides[user_api_key_auth] = lambda: auth
+    try:
+        with (
+            patch(
+                "litellm.proxy.rag_endpoints.endpoints.litellm.aquery",
+                new_callable=AsyncMock,
+                return_value=ModelResponse(model="model-a"),
+            ),
+            patch("litellm.vector_store_registry", None),
+            patch("litellm.rag_query_check_rerank_model", check_rerank_model),
+            patch("litellm.proxy.proxy_server.llm_router", llm_router),
+            patch(  # test-quality-ok: the vector store rows live in the database the fake client stands in for
+                "litellm.proxy.auth.auth_checks.get_managed_vector_store_rows_by_uuids", new=AsyncMock(return_value=[])
+            ),
+            patch(
+                "litellm.proxy.proxy_server.prisma_client",
+                _customer_database(customer_models) if customer_models is not None else None,
+            ),
+        ):
+            response: Final = TestClient(app).post(
+                "/v1/rag/query",
+                json={
+                    "model": "model-a",
+                    "messages": [{"role": "user", "content": "question-a"}],
+                    "retrieval_config": {"vector_store_id": "vs_test_123", "custom_llm_provider": "openai"},
+                    "rerank": {"enabled": True, "model": rerank_model},
+                },
+            )
+    finally:
+        app.dependency_overrides = original_overrides
+    return response.status_code
+
+
+@pytest.mark.parametrize(
+    "customer_models, check_rerank_model, expected",
+    (
+        (["model-a"], True, 403),
+        (["other-model"], True, 403),
+        (["model-a", "rerank-model-a"], True, 200),
+        (None, True, 200),
+        (["other-model"], False, 200),
+    ),
+    ids=(
+        "customer_allows_only_the_chat_model",
+        "customer_allows_neither",
+        "customer_allows_both",
+        "no_customer_binding",
+        "rerank_check_off_customer_omits_the_chat_model",
+    ),
+)
+def test_rag_query_checks_the_customer_model_scopes_for_both_models(
+    customer_models: Sequence[str] | None, check_rerank_model: bool, expected: int
+) -> None:
+    assert _rag_query_as_customer_key(customer_models, "rerank-model-a", check_rerank_model) == expected
+
+
+def test_rag_query_reads_the_customer_rerank_model_by_its_exact_name() -> None:
+    router: Final = Router(
+        model_list=[{"model_name": "model-a", "litellm_params": {"model": "openai/gpt-4o"}}],
+        model_group_alias={"rerank-model-a": "model-a"},
+    )
+    assert _rag_query_as_customer_key(["model-a"], "rerank-model-a", llm_router=router) == 403
